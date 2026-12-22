@@ -1,0 +1,38 @@
+# Tests UCP on Linux, then compares UCP, UDP and TCP while the network itself
+# (Linux "tc netem") loses packets. That is the only fair way to include TCP.
+name: UCP benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['ucp/**', '.github/workflows/ucp-benchmark.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s ucp/tests -t .
+      - name: Benchmark with 20 ms delay and 0, 5, 10, 20 % loss in each direction
+        run: |
+          sudo modprobe sch_netem || { sudo apt-get update -q && sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+          for loss in 0 5 10 20; do
+            sudo tc qdisc replace dev lo root netem delay 20ms loss "${loss}%"
+            tc -s qdisc show dev lo
+            python -m ucp.benchmark --loss-by network --loss "$loss" --messages 2000 --interval 10 --out results-network.csv
+          done
+          sudo tc -s qdisc show dev lo
+          sudo tc qdisc del dev lo root
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ucp-benchmark
+          path: results-network.csv

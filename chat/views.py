@@ -77,8 +77,8 @@ class LogoutView(APIView):
 
 class SendMessageView(APIView):
     """
-    STUB: writes straight to Postgres. Later the UCP layer replaces the body
-    of this view (send over UDP, wait for ACK, then update delivery_status).
+    Plain REST way to store a message. The desktop app does not use it: it
+    sends over UCP instead (see chat/ucp_handler.py).
     """
     def post(self, request):
         serializer = SendMessageSerializer(data=request.data)
@@ -90,7 +90,6 @@ class SendMessageView(APIView):
             recipient=serializer.validated_data['recipient_id'],
             content=content,
             checksum=crc32_hex(content),
-            # no network hop yet, so a successful DB write counts as delivered
             delivery_status=Message.DeliveryStatus.ACKED,
         )
         return Response(MessageSerializer(message).data, status=status.HTTP_201_CREATED)

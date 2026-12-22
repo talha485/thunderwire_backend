@@ -5,7 +5,8 @@ Sending:   DATA goes out; if no ACK arrives within `timeout` seconds the same
            bytes are sent again, at most `max_retries` times. Then: failed.
 Receiving: the handler runs first and the ACK goes out only after it succeeds,
            so an ACK really means "stored". A resent DATA packet is answered
-           again without running the handler twice.
+           again without running the handler twice. Refusals are not remembered,
+           because the reason may be gone later (e.g. the user signed in again).
 """
 import asyncio
 import hashlib
@@ -23,8 +24,17 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 2.0
 DEFAULT_MAX_RETRIES = 3
-REMEMBERED_REPLIES = 10_000
+REMEMBERED_ACKS = 10_000
 MAX_ACTIVE_HANDLERS = 1_000
+
+
+def run(coroutine):
+    """
+    Like asyncio.run(), but always on the selector event loop. The default loop
+    on Windows can stop receiving UDP for good when a client disappears: its
+    pending "port unreachable" error ends the read loop.
+    """
+    return asyncio.run(coroutine, loop_factory=asyncio.SelectorEventLoop)
 
 
 class ErrorCode(IntEnum):
@@ -102,10 +112,12 @@ class UCPEngine(asyncio.DatagramProtocol):
         self._closed = None
         self._next_packet_number = 0
         self._active = {}  # (addr, connection_id, msg_id) -> running handler task
-        self._replies = OrderedDict()  # same key -> (payload digest, type, payload)
+        self._acked = OrderedDict()  # (same key, payload digest) -> None, oldest first
 
     async def start(self, host='127.0.0.1', port=0):
         loop = asyncio.get_running_loop()
+        if not isinstance(loop, asyncio.SelectorEventLoop):
+            raise RuntimeError('UCP needs the selector event loop: start it with ucp.engine.run()')
         await loop.create_datagram_endpoint(lambda: self, local_addr=(host, port))
         return self
 
@@ -199,36 +211,33 @@ class UCPEngine(asyncio.DatagramProtocol):
         key = (addr, packet.connection_id, packet.msg_id)
         if key in self._active:
             return  # still being stored; the answer follows when that finishes
-        digest = hashlib.sha256(packet.payload).digest()
-        known = self._replies.get(key)
-        if known:
+        # Same id with a different payload is not a resend: the handler decides.
+        seen = (key, hashlib.sha256(packet.payload).digest())
+        if seen in self._acked:
             self._emit('duplicate', msg_id=packet.msg_id)
-            if known[0] == digest:
-                self._reply(packet, addr, known[1], known[2])
-            else:
-                self._reply(packet, addr, PacketType.ERROR,
-                            _error_payload(ErrorCode.CONFLICT, 'message id already used'))
+            self._reply(packet, addr, PacketType.ACK, b'')
             return
         if len(self._active) >= MAX_ACTIVE_HANDLERS:
             return  # overloaded: stay silent, the sender will retry
-        self._active[key] = asyncio.create_task(self._handle(key, digest, packet, addr))
+        self._active[key] = asyncio.create_task(self._handle(key, seen, packet, addr))
 
-    async def _handle(self, key, digest, packet, addr):
+    async def _handle(self, key, seen, packet, addr):
         try:
             await self.handler(packet, addr)
-            reply = (PacketType.ACK, b'')
         except Rejected as exc:
-            reply = (PacketType.ERROR, _error_payload(exc.code, exc.message))
+            self._emit('refused', msg_id=packet.msg_id)
+            self._reply(packet, addr, PacketType.ERROR, _error_payload(exc.code, exc.message))
+            return
         except Exception:
             log.exception('UCP handler failed; not acknowledging %s', packet.msg_id)
             return
         finally:
             del self._active[key]
-        self._replies[key] = (digest, *reply)
-        if len(self._replies) > REMEMBERED_REPLIES:
-            self._replies.popitem(last=False)
+        self._acked[seen] = None
+        if len(self._acked) > REMEMBERED_ACKS:
+            self._acked.popitem(last=False)
         self._emit('received', msg_id=packet.msg_id)
-        self._reply(packet, addr, *reply)
+        self._reply(packet, addr, PacketType.ACK, b'')
 
     def _reply(self, packet, addr, packet_type, payload):
         self._transmit(self._build(packet_type, packet.msg_id, payload, packet.connection_id),

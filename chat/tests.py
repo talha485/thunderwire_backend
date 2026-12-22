@@ -1,8 +1,17 @@
+import asyncio
+import uuid
 from datetime import timedelta
+from unittest import mock
 from django.contrib.auth.models import User
+from django.db import OperationalError
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APITestCase
+from ucp.engine import ErrorCode, Rejected, UCPEngine, run
+from ucp.message import ChatMessage, encode_message
+from ucp.packet import Packet, PacketType
 from .models import Message, Session
+from .ucp_handler import handle_packet, store_message
 from .utils import crc32_hex
 
 
@@ -112,3 +121,80 @@ class ApiFlowTests(APITestCase):
     def test_cors_allows_vite_dev_server(self):
         r = self.client.get('/api/status/', HTTP_ORIGIN='http://localhost:5173')
         self.assertEqual(r['Access-Control-Allow-Origin'], 'http://localhost:5173')
+
+
+def make_users():
+    # No passwords: hashing is slow and these tests never log in.
+    alice, bob = User.objects.create_user('alice'), User.objects.create_user('bob')
+    return alice, bob, Session.objects.create(user=alice)
+
+
+class UCPStoreTests(TestCase):
+    def setUp(self):
+        self.alice, self.bob, self.session = make_users()
+
+    def packet(self, text='hello', *, token=None, to=None, msg_id=None):
+        return Packet(PacketType.DATA, msg_id or uuid.uuid4(), encode_message(
+            ChatMessage(token or self.session.token, self.bob.id if to is None else to, text)))
+
+    def assertRejected(self, packet, code):
+        with self.assertRaises(Rejected) as caught:
+            store_message(packet)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_stores_message(self):
+        packet = self.packet('سلام 👋')
+        store_message(packet)
+        m = Message.objects.get()
+        self.assertEqual((m.msg_id, m.sender, m.recipient, m.content, m.checksum, m.delivery_status),
+                         (packet.msg_id, self.alice, self.bob, 'سلام 👋', crc32_hex('سلام 👋'), 1))
+
+    def test_resend_is_stored_once(self):
+        packet = self.packet()
+        store_message(packet)
+        store_message(packet)
+        self.assertEqual(Message.objects.count(), 1)
+
+    def test_reused_id_is_refused(self):
+        packet = self.packet('a')
+        store_message(packet)
+        self.assertRejected(self.packet('b', msg_id=packet.msg_id), ErrorCode.CONFLICT)
+        bobs = Session.objects.create(user=self.bob)
+        self.assertRejected(self.packet('a', msg_id=packet.msg_id, token=bobs.token), ErrorCode.CONFLICT)
+
+    def test_bad_sessions_are_refused(self):
+        self.assertRejected(self.packet(token=uuid.uuid4()), ErrorCode.UNAUTHORIZED)
+        self.session.expires_at = timezone.now()
+        self.session.save()
+        self.assertRejected(self.packet(), ErrorCode.UNAUTHORIZED)
+
+    def test_bad_messages_are_refused(self):
+        for packet in (self.packet('  '), self.packet('a\0b'), self.packet(to=999999), self.packet(to=2 ** 32 - 1),
+                       Packet(PacketType.DATA, uuid.uuid4(), b'short'),
+                       Packet(PacketType.DATA, uuid.uuid4(), self.packet().payload + b'\xff')):
+            with self.subTest(packet.payload):
+                self.assertRejected(packet, ErrorCode.BAD_REQUEST)
+        self.assertEqual(Message.objects.count(), 0)
+
+
+class UCPServerTests(TransactionTestCase):
+    """Real UDP into the real database, including a short database outage."""
+
+    def test_send_over_udp_survives_database_error(self):
+        _, bob, session = make_users()
+        payload = encode_message(ChatMessage(session.token, bob.id, 'over udp'))
+
+        async def scenario():
+            asyncio.get_running_loop().set_debug(False)
+            server = await UCPEngine(handle_packet).start()
+            client = await UCPEngine(timeout=1).start()
+            try:
+                with (mock.patch('chat.ucp_handler.store_message', side_effect=[OperationalError('down'), store_message]),
+                      self.assertLogs('ucp.engine', 'ERROR')):
+                    return await client.send(payload, server.address)
+            finally:
+                await client.close()
+                await server.close()
+        # the first attempt hits the outage, the second is stored
+        result = run(scenario())
+        self.assertEqual((result.status, result.attempts), ('acked', 2))

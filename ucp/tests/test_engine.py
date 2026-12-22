@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import socket
+import time
 import unittest
 import uuid
 from collections import Counter
@@ -26,6 +27,8 @@ class DropFirst(LossSimulator):
 
 
 class EngineTests(unittest.IsolatedAsyncioTestCase):
+    loop_factory = asyncio.SelectorEventLoop
+
     async def asyncSetUp(self):
         # This test class turns on asyncio debug mode, which is slow enough to
         # make answers miss the shortened timeouts used here.
@@ -138,15 +141,26 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.attempts, result.error_code, result.error),
                          ('rejected', 1, ErrorCode.BAD_REQUEST, 'no such user'))
 
-    async def test_same_id_with_different_text_is_a_conflict(self):
+    async def test_same_id_with_different_payload_reaches_the_handler(self):
         server, stored = await self.receiver()
         client = await self.engine()
         msg_id = uuid.uuid4()
-        self.assertEqual((await client.send(b'a', server.address, msg_id=msg_id)).status, 'acked')
-        self.assertEqual((await client.send(b'a', server.address, msg_id=msg_id)).status, 'acked')
-        result = await client.send(b'b', server.address, msg_id=msg_id)
-        self.assertEqual((result.status, result.error_code), ('rejected', ErrorCode.CONFLICT))
-        self.assertEqual([p.payload for p in stored], [b'a'])
+        for payload in (b'a', b'a', b'b'):
+            self.assertEqual((await client.send(payload, server.address, msg_id=msg_id)).status, 'acked')
+        self.assertEqual([p.payload for p in stored], [b'a', b'b'])
+
+    async def test_refused_message_can_succeed_later(self):
+        signed_in = False
+
+        async def handler(packet, addr):
+            if not signed_in:
+                raise Rejected(ErrorCode.UNAUTHORIZED, 'please sign in again')
+        server = await self.engine(handler)
+        client = await self.engine()
+        msg_id = uuid.uuid4()
+        self.assertEqual((await client.send(b'x', server.address, msg_id=msg_id)).status, 'rejected')
+        signed_in = True
+        self.assertEqual((await client.send(b'x', server.address, msg_id=msg_id)).status, 'acked')
 
     async def test_ack_from_stranger_or_wrong_connection_is_ignored(self):
         client = await self.engine()
@@ -168,10 +182,21 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 gone.sendto(b'garbage', server.address)
                 gone.sendto(b'', server.address)
                 gone.sendto(PacketBuilder.build(Packet(PacketType.DATA, uuid.uuid4(), b'bye')), server.address)
-            await asyncio.sleep(0.02)  # server now ACKs to a closed port
+            # The server now ACKs to a closed port. Blocking the loop lets the
+            # network error queue up, which made the default Windows loop deaf.
+            for _ in range(3):
+                await asyncio.sleep(0)
+                time.sleep(0.004)
         client = await self.engine()
         self.assertEqual((await client.send(b'still there?', server.address)).status, 'acked')
         self.assertEqual(len(stored), 21)
+
+    def test_refuses_the_unsafe_windows_loop(self):
+        if not hasattr(asyncio, 'ProactorEventLoop'):
+            self.skipTest('Windows only')
+        with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+            with self.assertRaisesRegex(RuntimeError, 'selector'):
+                runner.run(UCPEngine().start())
 
     async def test_close_frees_the_port(self):
         first = await UCPEngine().start()

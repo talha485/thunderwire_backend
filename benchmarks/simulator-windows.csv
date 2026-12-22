@@ -1,0 +1,10 @@
+protocol,loss_percent,loss_by,sent,delivered,delivered_percent,confirmed,duplicates,latency_median_ms,latency_p95_ms,latency_p99_ms,latency_max_ms
+UDP,0,simulator,1000,1000,100.0,1000,0,1.02,1.85,2.16,5.74
+UCP,0,simulator,1000,1000,100.0,1000,0,1.78,3.13,3.81,7.12
+TCP,0,simulator,1000,1000,100.0,1000,0,1.61,2.78,3.3,7.09
+UDP,5,simulator,1000,948,94.8,891,0,0.95,1.64,2.13,6.28
+UCP,5,simulator,1000,1000,100.0,999,0,1.46,510.71,515.61,1516.59
+UDP,10,simulator,1000,897,89.7,810,0,0.98,1.71,2.11,2.75
+UCP,10,simulator,1000,1000,100.0,998,0,1.65,514.78,1526.56,3530.0
+UDP,20,simulator,1000,799,79.9,657,0,0.92,1.57,1.96,4.08
+UCP,20,simulator,1000,998,99.8,980,0,1.93,1519.48,3528.86,3537.47

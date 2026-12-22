@@ -6,7 +6,9 @@ import time
 import unittest
 import uuid
 from collections import Counter
+from unittest import mock
 
+from ucp.crypto import ClientHandshake, accept
 from ucp.engine import ErrorCode, Rejected, UCPEngine
 from ucp.loss import LossSimulator
 from ucp.packet import Packet, PacketBuilder, PacketType
@@ -78,18 +80,16 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['sent', 'dropped'] + ['resent', 'dropped'] * 3 + ['failed'])
 
     async def test_retransmission_is_identical_bytes(self):
-        seen = []
-
-        class Silent(asyncio.DatagramProtocol):
-            def datagram_received(self, data, addr):
-                seen.append(data)
-        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            Silent, local_addr=('127.0.0.1', 0))
-        self.addCleanup(transport.close)
-        client = await self.engine()
-        await client.send(b'hi', transport.get_extra_info('sockname'))
-        self.assertEqual(len(seen), 4)
-        self.assertEqual(len(set(seen)), 1)
+        for connected in (False, True):  # first the HELLO, then a DATA packet
+            server, _ = await self.receiver()
+            client = await self.engine()
+            if connected:
+                await client.send(b'hello', server.address)
+            seen = []
+            server.datagram_received = lambda data, addr: seen.append(data)  # goes silent
+            result = await client.send(b'hi', server.address)
+            self.assertEqual((result.status, result.attempts), ('failed', 4))
+            self.assertEqual((len(seen), len(set(seen))), (4, 1))
 
     async def test_lost_ack_does_not_store_twice(self):
         server, stored = await self.receiver()
@@ -162,17 +162,91 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         signed_in = True
         self.assertEqual((await client.send(b'x', server.address, msg_id=msg_id)).status, 'acked')
 
-    async def test_ack_from_stranger_or_wrong_connection_is_ignored(self):
+    async def test_forged_answers_are_ignored(self):
+        async def never(packet, addr):
+            await asyncio.sleep(60)
+        server = await self.engine(never)
         client = await self.engine()
-        stranger = await self.engine()
-        peer = await self.engine()  # has no handler, so it never answers
         msg_id = uuid.uuid4()
-        sending = asyncio.create_task(client.send(b'x', peer.address, msg_id=msg_id, connection_id=5))
+        sending = asyncio.create_task(client.send(b'x', server.address, msg_id=msg_id))
         await asyncio.sleep(FAST / 2)
-        for engine, connection_id in ((stranger, 5), (peer, 6)):
-            engine.transport.sendto(PacketBuilder.build(
-                Packet(PacketType.ACK, msg_id, b'', connection_id)), client.address)
+        connection_id, connection = next(iter(server._connections.items()))
+        ack = Packet(PacketType.ACK, msg_id, b'', connection_id, 999)
+        wrong_key = accept(server.identity, connection_id, bytes([9]) + bytes(31)).channel
+        server.transport.sendto(PacketBuilder.build(ack), client.address)  # not encrypted
+        server.transport.sendto(wrong_key.seal(ack), client.address)
+        stranger = await self.engine()  # right key, wrong address
+        stranger.transport.sendto(connection.channel.seal(ack), client.address)
         self.assertEqual((await sending).status, 'failed')
+
+    async def test_server_restart_reconnects_automatically(self):
+        server, stored = await self.receiver()
+        client = await self.engine(timeout=2)
+        await client.send(b'before', server.address)
+        server._connections.clear()  # what a restart does
+        results = await asyncio.gather(*(client.send(str(i).encode(), server.address) for i in range(20)))
+        self.assertEqual({r.status for r in results}, {'acked'})
+        self.assertEqual(len(stored), 21)
+        self.assertEqual(len(server._connections), 1)  # 20 messages, one new handshake
+
+    async def test_forged_unknown_connection_cannot_lose_a_message(self):
+        server, stored = await self.receiver()
+        client = await self.engine()
+        await client.send(b'first', server.address)
+        original = client.datagram_received
+
+        def attack(data, addr):
+            packet = PacketBuilder.parse(data)
+            if packet.type == PacketType.ACK:
+                original(PacketBuilder.build(Packet(
+                    PacketType.ERROR, packet.msg_id, bytes([ErrorCode.UNKNOWN_CONNECTION]), packet.connection_id)), addr)
+            original(data, addr)
+        client.datagram_received = attack
+        result = await client.send(b'second', server.address)
+        self.assertIn(result.status, ('acked', 'failed'))  # never hangs, never lies
+        client.datagram_received = original
+        self.assertEqual((await client.send(b'third', server.address)).status, 'acked')
+        self.assertIn(b'second', [p.payload for p in stored])
+
+    async def test_changed_server_identity_is_refused(self):
+        server, stored = await self.receiver()
+        good = server.identity.public_key().public_bytes_raw()
+        client = await self.engine(trusted_key=bytes(32))
+        result = await client.send(b'secret', server.address)
+        self.assertEqual(result.status, 'rejected')
+        self.assertIn('identity', result.error)
+        self.assertEqual(stored, [])
+        client.trusted_key = good
+        self.assertEqual((await client.send(b'secret', server.address)).status, 'acked')
+
+    async def test_nothing_readable_on_the_wire_and_replay_is_harmless(self):
+        server, stored = await self.receiver()
+        client = await self.engine()
+        wire = []
+        for engine in (server, client):
+            def record(data, addr, original=engine.datagram_received):
+                wire.append(data)
+                original(data, addr)
+            engine.datagram_received = record
+        await client.send(b'TOP SECRET TEXT', server.address)
+        self.assertEqual(len(wire), 4)  # HELLO, WELCOME, DATA, ACK
+        self.assertFalse(any(b'SECRET' in data for data in wire))
+        stranger = await self.engine()
+        for data in list(wire):
+            stranger.transport.sendto(data, server.address)
+        await asyncio.sleep(FAST)
+        self.assertEqual(len(stored), 1)
+
+    async def test_hello_flood_does_not_push_out_real_clients(self):
+        server, _ = await self.receiver()
+        client = await self.engine()
+        await client.send(b'x', server.address)
+        with mock.patch('ucp.engine.MAX_CONNECTIONS', 10):
+            for i in range(50):
+                server._receive_hello(Packet(PacketType.HELLO, uuid.uuid4(), ClientHandshake(i).hello, i), client.address)
+        self.assertEqual(len(server._connections), 10)
+        result = await client.send(b'y', server.address)
+        self.assertEqual((result.status, result.attempts), ('acked', 1))
 
     async def test_server_survives_garbage_and_vanished_clients(self):
         server, stored = await self.receiver()
@@ -189,7 +263,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.004)
         client = await self.engine()
         self.assertEqual((await client.send(b'still there?', server.address)).status, 'acked')
-        self.assertEqual(len(stored), 21)
+        self.assertEqual(len(stored), 1)  # unencrypted messages are never stored
 
     def test_refuses_the_unsafe_windows_loop(self):
         if not hasattr(asyncio, 'ProactorEventLoop'):

@@ -1,7 +1,10 @@
 asgiref==3.12.1
-Django==6.1.1
+cffi==2.1.1
+cryptography==51.0.1
 django-cors-headers==4.9.0
+Django==6.1.1
 djangorestframework==3.18.1
 psycopg2-binary==2.9.13
+pycparser==3.12
 sqlparse==0.6.0
 tzdata==2026.4

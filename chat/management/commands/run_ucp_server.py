@@ -1,9 +1,11 @@
 import asyncio
 from datetime import datetime
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from chat.ucp_handler import handle_packet
+from ucp.crypto import fingerprint, load_or_create_identity
 from ucp.engine import UCPEngine, run
 
 SHOWN_EVENTS = {
@@ -11,6 +13,7 @@ SHOWN_EVENTS = {
     'refused': 'REFUSED',
     'duplicate': 'DUPLICATE, answered again',
     'invalid': 'INVALID, ignored',
+    'unknown_connection': 'UNKNOWN CLIENT, asked to reconnect',
 }
 
 
@@ -20,20 +23,27 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--host', default='127.0.0.1', help='use 0.0.0.0 to accept other computers')
         parser.add_argument('--port', type=int, default=9000)
+        parser.add_argument('--key-file', default=settings.BASE_DIR / 'ucp_server_key.pem',
+                            help='permanent server key, created on first start')
 
     def handle(self, *args, **options):
         try:
-            run(self.serve(options['host'], options['port']))
+            identity = load_or_create_identity(options['key_file'])
+        except (OSError, ValueError) as exc:
+            raise CommandError(f'cannot use the server key: {exc}') from exc
+        try:
+            run(self.serve(options['host'], options['port'], identity))
         except KeyboardInterrupt:
             self.stdout.write('UCP server stopped')
 
-    async def serve(self, host, port):
-        engine = UCPEngine(handle_packet, on_event=self.show)
+    async def serve(self, host, port, identity):
+        engine = UCPEngine(handle_packet, identity=identity, on_event=self.show)
         try:
             await engine.start(host, port)
         except OSError as exc:
             raise CommandError(f'cannot listen on UDP {host}:{port}: {exc}') from exc
         self.stdout.write(f'UCP server listening on UDP {host}:{port} (Ctrl+C to stop)')
+        self.stdout.write(f'Server key: {fingerprint(identity.public_key().public_bytes_raw())}')
         self.stdout.flush()
         try:
             while True:

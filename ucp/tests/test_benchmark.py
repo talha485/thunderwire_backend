@@ -7,7 +7,7 @@ from ucp.engine import run
 class BenchmarkTests(unittest.TestCase):
     def test_no_loss_delivers_everything_once(self):
         rows = run(measure(0, 'simulator', 50, 0.002))
-        self.assertEqual([r.protocol for r in rows], ['UDP', 'UCP (2 s timeout)', 'UCP (0.5 s timeout)', 'TCP'])
+        self.assertEqual([r.protocol for r in rows], ['UDP', 'UCP', 'TCP'])
         for row in rows:
             self.assertEqual((row.delivered, row.confirmed, row.duplicates), (50, 50, 0), row.protocol)
 
@@ -15,7 +15,7 @@ class BenchmarkTests(unittest.TestCase):
         rows = {r.protocol: r for r in run(measure(20, 'simulator', 200, 0.001))}
         self.assertNotIn('TCP', rows)
         self.assertLess(rows['UDP'].delivered_percent, 90)
-        self.assertGreater(rows['UCP (0.5 s timeout)'].delivered_percent, 95)
+        self.assertGreater(rows['UCP'].delivered_percent, 95)
 
     def test_percentiles(self):
         recorder = Recorder()

@@ -85,7 +85,7 @@ async def send_steadily(send_one, count, interval):
     await asyncio.gather(*tasks)
 
 
-async def measure_ucp(count, interval, loss, timeout):
+async def measure_ucp(count, interval, loss):
     recorder = Recorder()
     warm_up = True
 
@@ -93,7 +93,7 @@ async def measure_ucp(count, interval, loss, timeout):
         if not warm_up:
             recorder.received[packet.payload[:16]] += 1
     server = await UCPEngine(store).start(HOST)
-    client = await UCPEngine(timeout=timeout).start(HOST)
+    client = await UCPEngine().start(HOST)
     try:
         while (await client.send(b'connect', server.address)).status != 'acked':
             pass
@@ -199,8 +199,7 @@ async def measure(loss_percent, loss_by, count, interval, seed=1):
         return LossSimulator(loss_percent / 100 if simulated else 0, seed)
     jobs = {
         'UDP': measure_udp(count, interval, loss()),
-        'UCP (2 s timeout)': measure_ucp(count, interval, loss(), 2.0),
-        'UCP (0.5 s timeout)': measure_ucp(count, interval, loss(), 0.5),
+        'UCP': measure_ucp(count, interval, loss()),
     }
     if not simulated or loss_percent == 0:
         jobs['TCP'] = measure_tcp(count, interval)

@@ -4,8 +4,10 @@ UCP reliability engine.  Twin file: thunderwire/electron/ucp/engine.cjs
 Connecting: before the first message to a server, HELLO/WELCOME agree on keys
             (see crypto.py). Everything after that is encrypted.
 Sending:    DATA goes out; if no ACK arrives within `timeout` seconds the same
-            bytes are sent again, at most `max_retries` times. Then: failed.
-            HELLO follows the same rule.
+            bytes are sent again, at most `max_retries` times. The wait doubles
+            every time (0.5, 1, 2, 4 s): one lost packet is repaired quickly, a
+            short network outage is survived, and a busy network is not flooded.
+            Then: failed. HELLO follows the same rule.
 Receiving:  the handler runs first and the ACK goes out only after it succeeds,
             so an ACK really means "stored". A resent DATA packet is answered
             again without running the handler twice. Refusals are not remembered,
@@ -32,7 +34,7 @@ from .packet import FLAG_ENCRYPTED, Packet, PacketBuilder, PacketError, PacketTy
 
 log = logging.getLogger(__name__)
 
-DEFAULT_TIMEOUT = 2.0
+DEFAULT_TIMEOUT = 0.5  # first wait; it was a fixed 2 s until the benchmark
 DEFAULT_MAX_RETRIES = 3
 REMEMBERED_ACKS = 10_000
 MAX_ACTIVE_HANDLERS = 1_000
@@ -234,7 +236,7 @@ class UCPEngine(asyncio.DatagramProtocol):
                 self._emit('sent' if attempt == 1 else 'resent',
                            type=packet_type.name, msg_id=msg_id, attempt=attempt)
                 self._transmit(datagram, addr, msg_id)
-                await asyncio.wait([answer], timeout=self.timeout)
+                await asyncio.wait([answer], timeout=self.timeout * 2 ** (attempt - 1))
                 if answer.done():
                     return answer.result(), attempt
             return None, attempt

@@ -13,7 +13,7 @@ from ucp.engine import ErrorCode, Rejected, UCPEngine
 from ucp.loss import LossSimulator
 from ucp.packet import Packet, PacketBuilder, PacketType
 
-FAST = 0.25  # seconds, instead of the real 2 s
+FAST = 0.15  # seconds, instead of the real 0.5 s
 
 
 class DropFirst(LossSimulator):
@@ -76,8 +76,17 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         client = await self.engine(loss=LossSimulator(1.0), on_event=lambda name, info: events.append(name))
         result = await client.send(b'hi', ('127.0.0.1', 9))
         self.assertEqual((result.status, result.attempts), ('failed', 4))
-        self.assertGreaterEqual(result.elapsed, FAST * 4 * 0.9)
+        self.assertGreaterEqual(result.elapsed, FAST * (1 + 2 + 4 + 8) * 0.95)
         self.assertEqual(events, ['sent', 'dropped'] + ['resent', 'dropped'] * 3 + ['failed'])
+
+    async def test_wait_doubles_after_every_retry(self):
+        clock = asyncio.get_running_loop().time
+        times = []
+        client = await self.engine(loss=LossSimulator(1.0), on_event=lambda name, info: times.append(clock()))
+        await client.send(b'hi', ('127.0.0.1', 9))
+        starts = [*times[0:8:2], times[8]]  # sent, resent x3, failed (between them: dropped)
+        for i, expected in enumerate((1, 2, 4, 8)):
+            self.assertAlmostEqual((starts[i + 1] - starts[i]) / FAST, expected, delta=0.5)
 
     async def test_retransmission_is_identical_bytes(self):
         for connected in (False, True):  # first the HELLO, then a DATA packet

@@ -90,12 +90,22 @@ DATABASES = {
         'PASSWORD': os.environ['TW_DB_PASSWORD'],
         'HOST': 'localhost',
         'PORT': '5432',
+        # Opening a connection takes about 150 ms, so keep some open and share them.
+        'OPTIONS': {'pool': {'min_size': 2, 'max_size': 20}},
+        'CONN_HEALTH_CHECKS': True,  # replaces connections that broke, e.g. after a database restart
     }
 }
 
 
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
+
+# New passwords use scrypt. It is strong and much faster here than Django's default
+# of 1.5 million PBKDF2 rounds. Old accounts change at their next sign-in.
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.ScryptPasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+]
 
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -111,6 +121,16 @@ AUTH_PASSWORD_VALIDATORS = [
         'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
     },
 ]
+
+
+# Django hides server errors when DEBUG is off; show them in the server window.
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'stderr': {'class': 'logging.StreamHandler'}},
+    'loggers': {'django.request': {'handlers': ['stderr'], 'level': 'ERROR', 'propagate': False}},
+}
 
 
 # Internationalization

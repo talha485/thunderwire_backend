@@ -1,9 +1,12 @@
 import asyncio
+import io
+import logging
 import uuid
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import OperationalError
@@ -49,7 +52,25 @@ class ApiFlowTests(APITestCase):
         self.assertFalse(User.objects.filter(username='dave').exists())
 
     def test_password_is_hashed_not_plaintext(self):
-        self.assertTrue(self.alice.password.startswith('pbkdf2_sha256$'))
+        self.assertTrue(self.alice.password.startswith('scrypt$'))
+
+    def test_old_password_hash_is_upgraded_at_sign_in(self):
+        old = make_password('pass12345', hasher='pbkdf2_sha256')
+        User.objects.filter(pk=self.alice.pk).update(password=old)
+        self.login()
+        self.alice.refresh_from_db()
+        self.assertTrue(self.alice.password.startswith('scrypt$'))
+        self.login()
+
+    def test_server_errors_are_shown(self):
+        self.login()
+        self.client.raise_request_exception = False
+        with (mock.patch('chat.views.UserListView.get_queryset', side_effect=RuntimeError('boom')),
+              mock.patch('sys.stderr', new_callable=io.StringIO) as shown):
+            handler = logging.getLogger('django.request').handlers[0]
+            with mock.patch.object(handler, 'stream', shown):
+                self.assertEqual(self.client.get('/api/users/list/').status_code, 500)
+        self.assertIn('RuntimeError: boom', shown.getvalue())
 
     def test_login_issues_24h_uuid_token(self):
         token = self.login()

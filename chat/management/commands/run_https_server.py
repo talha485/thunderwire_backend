@@ -10,11 +10,19 @@ from chat.https_cert import load_or_create_certificate
 
 
 def local_addresses():
-    """This computer's own IPv4 addresses, looked up at every start because Wi-Fi may change them."""
+    """This computer's own IPv4 addresses, the one of the active network first."""
+    addresses = []
     try:
-        return socket.gethostbyname_ex(socket.gethostname())[2]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('192.0.2.1', 9))  # sends nothing, only picks the network
+            addresses.append(probe.getsockname()[0])
     except OSError:
-        return []
+        pass  # no network with a gateway
+    try:
+        addresses += socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        pass
+    return list(dict.fromkeys(addresses))
 
 
 class Command(BaseCommand):
@@ -38,7 +46,9 @@ class Command(BaseCommand):
         if host == '0.0.0.0':
             addresses = local_addresses()
             settings.ALLOWED_HOSTS = [*settings.ALLOWED_HOSTS, *addresses]
-            self.stdout.write(f'Server address for other computers: {" or ".join(addresses) or "unknown, run ipconfig"}')
+            self.stdout.write(f'Server address for other computers: {addresses[0] if addresses else "unknown, run ipconfig"}')
+            if addresses[1:]:
+                self.stdout.write(f'  (if this computer is the hotspot, or that fails: {" or ".join(addresses[1:])})')
         self.stdout.flush()
         # The static files handler only serves the admin pages' styles.
         uvicorn.run(ASGIStaticFilesHandler(get_asgi_application()), host=host, port=port,

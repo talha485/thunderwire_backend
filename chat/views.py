@@ -1,5 +1,5 @@
 from django.contrib.auth.models import User
-from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
@@ -67,7 +67,7 @@ class LoginView(APIView):
             make_password(password)  # takes as long as a real check, so the time does not reveal which names exist
             return Response({'error': 'invalid credentials'}, status=status.HTTP_401_UNAUTHORIZED)
 
-        if not user.is_active or not check_password(password, user.password):
+        if not user.is_active or not user.check_password(password):
             return Response({'error': 'invalid credentials'}, status=status.HTTP_401_UNAUTHORIZED)
 
         # housekeeping: drop this user's expired sessions

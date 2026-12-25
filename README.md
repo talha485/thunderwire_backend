@@ -30,6 +30,14 @@ New-NetFirewallRule -DisplayName "ThunderWire HTTPS" -Direction Inbound -Protoco
 New-NetFirewallRule -DisplayName "ThunderWire UCP" -Direction Inbound -Protocol UDP -LocalPort 9000 -Profile Private -Action Allow
 ```
 
+Windows treats a new Wi-Fi as public, where these rules do not apply. Mark it as private first:
+
+```powershell
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+```
+
+University and hotel networks often do not let two computers reach each other. Use your own hotspot there.
+
 `https_server.pem` and `ucp_server_key.pem` are created at the first start. Keep them and never share them:
 the apps remember them and refuse a server with different ones.
 

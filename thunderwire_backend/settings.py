@@ -10,7 +10,10 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -19,13 +22,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-63ws@w)$6*1=g_h+#x82@-)dk)0*c-8!gjy13fv1m2fp-28)*^'
+# Secrets and per-computer settings come from the environment or from .env,
+# which is never committed. See .env.example.
+load_dotenv(BASE_DIR / '.env')
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+SECRET_KEY = os.environ['TW_SECRET_KEY']
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+# Shows detailed error pages; never enable it for other people.
+DEBUG = os.environ.get('TW_DEBUG') == '1'
+
+ALLOWED_HOSTS = os.environ.get('TW_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
 
 
 # Application definition
@@ -81,7 +87,7 @@ DATABASES = {
         'ENGINE': 'django.db.backends.postgresql',
         'NAME': 'thunderwire_db',
         'USER': 'thunderwire_user',
-        'PASSWORD': 'choose_a_password',
+        'PASSWORD': os.environ['TW_DB_PASSWORD'],
         'HOST': 'localhost',
         'PORT': '5432',
     }
@@ -146,12 +152,15 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    # Against password guessing: login attempts per client address.
+    'DEFAULT_THROTTLE_RATES': {'login': '10/min'},
+    # No proxy in front of us: do not believe X-Forwarded-For.
+    'NUM_PROXIES': 0,
 }
 
 
-# CORS - lets the React/Electron frontend call the API.
-# Vite dev server runs on 5173. A packaged Electron app loading from file://
-# sends Origin: null, which will need handling at packaging time.
+# CORS - only for opening the frontend in a normal browser during development.
+# The desktop app calls the API from its main process, where CORS does not apply.
 
 CORS_ALLOWED_ORIGINS = [
     'http://localhost:5173',

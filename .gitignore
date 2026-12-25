@@ -6,3 +6,4 @@ db.sqlite3
 .idea/
 .vscode/
 ucp_server_key.pem
+https_server.pem

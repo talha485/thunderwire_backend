@@ -1,17 +1,20 @@
 from django.contrib.auth.models import User
-from django.contrib.auth.hashers import check_password
+from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.generics import ListAPIView
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework import status
 from .models import Message, Session
-from .serializers import UserSerializer, MessageSerializer, SendMessageSerializer
+from .serializers import (
+    LoginSerializer, MessageSerializer, RegisterSerializer, SendMessageSerializer, UserSerializer,
+)
 from .utils import crc32_hex
 
 HISTORY_LIMIT = 50
@@ -22,13 +25,13 @@ class RegisterView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        username = request.data.get('username')
-        password = request.data.get('password')
+        serializer = RegisterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        username = serializer.validated_data['username']
+        password = serializer.validated_data['password']
 
-        if not username or not password:
-            return Response({'error': 'username and password required'}, status=status.HTTP_400_BAD_REQUEST)
-
-        if User.objects.filter(username=username).exists():
+        # "ALICE" would be too easy to confuse with "alice".
+        if User.objects.filter(username__iexact=username).exists():
             return Response({'error': 'username already taken'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Runs AUTH_PASSWORD_VALIDATORS from settings (min length 8, not too
@@ -38,21 +41,30 @@ class RegisterView(APIView):
         except ValidationError as e:
             return Response({'error': ' '.join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
-        user = User.objects.create_user(username=username, password=password)
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(username=username, password=password)
+        except IntegrityError:  # someone else took the name a moment ago
+            return Response({'error': 'username already taken'}, status=status.HTTP_400_BAD_REQUEST)
         return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
 
 class LoginView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
 
     def post(self, request):
-        username = request.data.get('username')
-        password = request.data.get('password')
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        username = serializer.validated_data['username']
+        password = serializer.validated_data['password']
 
         try:
             user = User.objects.get(username=username)
         except User.DoesNotExist:
+            make_password(password)  # takes as long as a real check, so the time does not reveal which names exist
             return Response({'error': 'invalid credentials'}, status=status.HTTP_401_UNAUTHORIZED)
 
         if not user.is_active or not check_password(password, user.password):
@@ -108,7 +120,7 @@ class MessageHistoryView(ListAPIView):
 
         peer_id = self.request.query_params.get('with')
         if peer_id:
-            if not peer_id.isdigit():
+            if not peer_id.isdecimal():
                 return Message.objects.none()
             qs = qs.filter(
                 Q(sender=me, recipient_id=peer_id) | Q(sender_id=peer_id, recipient=me)

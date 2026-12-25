@@ -1,24 +1,32 @@
 import asyncio
 import uuid
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.db import OperationalError
-from django.test import TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 from ucp.engine import ErrorCode, Rejected, UCPEngine, run
 from ucp.message import ChatMessage, encode_message
 from ucp.packet import Packet, PacketType
+from .https_cert import load_or_create_certificate
 from .models import Message, Session
 from .ucp_handler import handle_packet, store_message
 from .utils import crc32_hex
 
 
 class ApiFlowTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):  # once for all tests, because hashing a password is slow
+        cls.alice = User.objects.create_user('alice', password='pass12345')
+        cls.bob = User.objects.create_user('bob', password='pass12345')
+
     def setUp(self):
-        self.alice = User.objects.create_user('alice', password='pass12345')
-        self.bob = User.objects.create_user('bob', password='pass12345')
+        cache.clear()  # the login limit is counted there
 
     def login(self, username='alice'):
         r = self.client.post('/api/login/', {'username': username, 'password': 'pass12345'}, format='json')
@@ -121,6 +129,62 @@ class ApiFlowTests(APITestCase):
     def test_cors_allows_vite_dev_server(self):
         r = self.client.get('/api/status/', HTTP_ORIGIN='http://localhost:5173')
         self.assertEqual(r['Access-Control-Allow-Origin'], 'http://localhost:5173')
+
+
+class HttpsCertificateTests(SimpleTestCase):
+    def test_certificate_is_created_once_and_kept(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'https.pem'
+            first = load_or_create_certificate(path)
+            content = path.read_bytes()
+            self.assertEqual(load_or_create_certificate(path), first)
+            self.assertEqual(path.read_bytes(), content)
+            self.assertNotEqual(load_or_create_certificate(Path(folder) / 'other.pem'), first)
+
+
+# A fast hash: these tests are about the input, not about password strength.
+@override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
+class AccountInputTests(APITestCase):
+    def setUp(self):
+        cache.clear()  # the login limit is counted there
+        self.alice = User.objects.create_user('alice', password='pass12345')
+
+    def register(self, username, password='Str0ng-pass'):
+        return self.client.post('/api/register/', {'username': username, 'password': password}, format='json')
+
+    def login(self, password, **headers):
+        return self.client.post('/api/login/', {'username': 'alice', 'password': password}, format='json', **headers)
+
+    def test_bad_input_is_a_400_not_a_crash(self):
+        for username in ('a' * 151, 'a\0b', '   ', 'two words', '', None, ['x']):
+            with self.subTest(username):
+                self.assertEqual(self.register(username).status_code, 400)
+        self.assertEqual(self.register('bob', 1234567890123).status_code, 400)
+        for url in ('/api/register/', '/api/login/'):
+            for body in ({}, [1], {'username': 'a\0', 'password': 'x'}):
+                with self.subTest(url, body=body):
+                    self.assertEqual(self.client.post(url, body, format='json').status_code, 400)
+        self.assertEqual(User.objects.count(), 1)
+
+    def test_same_name_in_other_case_is_taken(self):
+        self.assertEqual(self.register('ALICE').data['error'], 'username already taken')
+
+    def test_name_taken_at_the_same_moment(self):
+        with mock.patch('chat.views.User.objects.filter') as check:
+            check.return_value.exists.return_value = False
+            self.assertEqual(self.register('alice').data['error'], 'username already taken')
+
+    def test_password_guessing_is_limited(self):
+        for i in range(10):
+            self.assertEqual(self.login('wrong', HTTP_X_FORWARDED_FOR=f'10.0.0.{i}').status_code, 401)
+        self.assertEqual(self.login('wrong', HTTP_X_FORWARDED_FOR='10.0.0.99').status_code, 429)
+
+    def test_history_with_odd_user_ids(self):
+        session = Session.objects.create(user=self.alice)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {session.token}')
+        for peer in ('²', '9' * 30, '-1', 'x'):
+            r = self.client.get('/api/messages/history/', {'with': peer})
+            self.assertEqual((r.status_code, r.data), (200, []), peer)
 
 
 def make_users():

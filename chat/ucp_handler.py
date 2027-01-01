@@ -1,6 +1,6 @@
 """Stores chat messages that arrive over UCP. Returning normally means ACK."""
 from asgiref.sync import sync_to_async
-from django.db import InterfaceError, OperationalError, connection
+from django.db import InterfaceError, OperationalError, connection, transaction
 from rest_framework.exceptions import ValidationError
 
 from ucp.engine import ErrorCode, Rejected
@@ -53,21 +53,24 @@ def store_message(packet) -> Message:
             raise Rejected(ErrorCode.BAD_REQUEST, 'the message you reply to is not in this chat')
 
     # msg_id is unique in the database, which also settles two copies at the same moment.
-    message, created = Message.objects.get_or_create(
-        msg_id=packet.msg_id,
-        defaults={
-            'sender': session.user,
-            **chat.target,
-            'content': content,
-            'attachment': attachment,
-            'reply_to': reply_to,
-            'checksum': crc32_hex(content),
-            'delivery_status': Message.DeliveryStatus.ACKED,
-        },
-    )
+    # Together with announce(): a stored message that nobody hears about would look lost.
+    with transaction.atomic():
+        message, created = Message.objects.get_or_create(
+            msg_id=packet.msg_id,
+            defaults={
+                'sender': session.user,
+                **chat.target,
+                'content': content,
+                'attachment': attachment,
+                'reply_to': reply_to,
+                'checksum': crc32_hex(content),
+                'delivery_status': Message.DeliveryStatus.ACKED,
+            },
+        )
+        if created:
+            announce(message, new=True)
     if not created:
         return _check_same(message, incoming, session.user)
-    announce(message, new=True)
     return message
 
 

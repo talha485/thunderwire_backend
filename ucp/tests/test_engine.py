@@ -198,6 +198,18 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(stored), 21)
         self.assertEqual(len(server._connections), 1)  # 20 messages, one new handshake
 
+    async def test_dead_keys_are_replaced_after_a_failure(self):
+        # A restart between two HELLOs can leave both sides with different keys. The server
+        # must ignore what it cannot decrypt, so only the client can notice and reconnect.
+        server, stored = await self.receiver()
+        client = await self.engine()
+        await client.send(b'before', server.address)
+        connection = next(iter(server._connections.values()))
+        connection.channel = accept(server.identity, 1, bytes([9]) + bytes(31)).channel
+        self.assertEqual((await client.send(b'lost', server.address)).status, 'failed')
+        self.assertEqual((await client.send(b'after', server.address)).status, 'acked')
+        self.assertEqual([p.payload for p in stored], [b'before', b'after'])
+
     async def test_forged_unknown_connection_cannot_lose_a_message(self):
         server, stored = await self.receiver()
         client = await self.engine()

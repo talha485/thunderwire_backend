@@ -215,6 +215,8 @@ class UCPEngine(asyncio.DatagramProtocol):
                 reply, tries = await self._exchange(PacketType.DATA, datagram, addr, msg_id, session)
                 attempts += tries
                 if reply is None:
+                    # Maybe the server cannot read our keys any more: make new ones next time.
+                    self._disconnect(addr, session)
                     return result('failed')
                 if reply.type == PacketType.ACK:
                     return result('acked')

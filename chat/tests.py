@@ -251,6 +251,17 @@ class UCPStoreTests(TestCase):
         store_message(packet)
         self.assertEqual(Message.objects.count(), 1)
 
+    def test_message_is_not_stored_without_its_announcement(self):
+        # Otherwise the resend would be confirmed, but the other person's open chat would never hear of it.
+        packet = self.packet()
+        with mock.patch('chat.ucp_handler.announce', side_effect=OperationalError('down')):
+            with self.assertRaises(OperationalError):
+                store_message(packet)
+        self.assertEqual(Message.objects.count(), 0)
+        with mock.patch('chat.ucp_handler.announce') as announce:
+            store_message(packet)
+        announce.assert_called_once()
+
     def test_reused_id_is_refused(self):
         packet = self.packet('a')
         store_message(packet)

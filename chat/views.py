@@ -1,23 +1,41 @@
+import re
+from collections import Counter
+from datetime import timedelta
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Q
+from django.db.models import Count, Max, OuterRef, Prefetch, Q, Subquery
+from django.db.models.functions import Coalesce
+from django.http import HttpResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.views import APIView
 from rest_framework.generics import ListAPIView
+from rest_framework.parsers import FileUploadParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework import status
-from .models import Message, Session
+from .chats import chat_from_key, find_chat, visible_messages
+from .live import announce, call_signal, hub
+from .models import Attachment, Group, Message, Profile, Reaction, ReadMark, Session
 from .serializers import (
-    LoginSerializer, MessageSerializer, RegisterSerializer, SendMessageSerializer, UserSerializer,
+    AttachmentSerializer, CallLogSerializer, ContentSerializer, GroupSerializer, LoginSerializer, MembersSerializer,
+    MessageSerializer, PasswordSerializer, ReactionInputSerializer, ReadSerializer, RegisterSerializer,
+    SendMessageSerializer, SignalSerializer, StatusSerializer, UploadSerializer, UserSerializer,
 )
 from .utils import crc32_hex
 
 HISTORY_LIMIT = 50
+HISTORY_LIMIT_SINCE = 1000  # jumping to an old message loads everything after it
+SEARCH_LIMIT = 30
+KEEP_UNSENT_FILES = timedelta(days=7)  # so that a failed message can still be retried
+MAX_PHOTO_BYTES = 200_000
+MAX_SIGNAL_BYTES = 100_000
 
 
 class RegisterView(APIView):
@@ -46,6 +64,7 @@ class RegisterView(APIView):
                 user = User.objects.create_user(username=username, password=password)
         except IntegrityError:  # someone else took the name a moment ago
             return Response({'error': 'username already taken'}, status=status.HTTP_400_BAD_REQUEST)
+        hub.publish(None, {'type': 'refresh'})  # the new person appears in all sidebars
         return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
 
@@ -87,6 +106,88 @@ class LogoutView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class PasswordView(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
+
+    def post(self, request):
+        serializer = PasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not request.user.check_password(serializer.validated_data['old_password']):
+            return Response({'error': 'the current password is wrong'}, status=status.HTTP_400_BAD_REQUEST)
+        password = serializer.validated_data['new_password']
+        try:
+            validate_password(password, user=request.user)
+        except ValidationError as e:
+            return Response({'error': ' '.join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        request.user.set_password(password)
+        request.user.save(update_fields=['password'])
+        # Whoever knew the old password is signed out everywhere else.
+        Session.objects.filter(user=request.user).exclude(pk=request.auth.pk).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ---- what the sidebar shows --------------------------------------------------
+
+class OverviewView(APIView):
+    """All people and groups with unread counts, for the sidebar."""
+
+    def get(self, request):
+        me = request.user
+        direct = Message.objects.filter(group=None)
+        last = Counter()  # user id -> newest message id
+        for person, rows in (('recipient', direct.filter(sender=me)), ('sender', direct.filter(recipient=me))):
+            for user_id, newest in rows.values_list(person).annotate(Max('id')).order_by():
+                last[user_id] = max(last[user_id], newest)
+        marks = ReadMark.objects.filter(user=me)
+        unread = dict(
+            direct.filter(recipient=me, deleted_at=None)
+            .filter(id__gt=Coalesce(Subquery(marks.filter(peer=OuterRef('sender')).values('last_id')[:1]), 0))
+            .values_list('sender').annotate(Count('id')).order_by())
+        seen = dict(ReadMark.objects.filter(peer=me).values_list('user', 'last_id'))
+        profiles = {p.user_id: p for p in Profile.objects.defer('photo')}
+
+        def person(user):
+            profile = profiles.get(user.id)
+            return {
+                'id': user.id, 'username': user.username,
+                'status': profile.status if profile else '',
+                'photo': profile.photo_version if profile else 0,
+                'last_seen': profile.last_seen if profile else None,
+                'online': hub.is_online(user.id),
+                'last_id': last[user.id], 'unread': unread.get(user.id, 0), 'seen': seen.get(user.id, 0),
+            }
+
+        mine = Group.objects.filter(members=me)
+        group_last = dict(Message.objects.filter(group__in=mine).values_list('group').annotate(Max('id')).order_by())
+        group_unread = dict(
+            Message.objects.filter(group__in=mine, deleted_at=None).exclude(sender=me)
+            .filter(id__gt=Coalesce(Subquery(marks.filter(group=OuterRef('group')).values('last_id')[:1]), 0))
+            .values_list('group').annotate(Count('id')).order_by())
+        groups = Group.objects.filter(Q(is_public=True) | Q(pk__in=mine)).prefetch_related(
+            Prefetch('members', User.objects.only('id'))).order_by('name', 'id')
+
+        return Response({
+            'me': person(me),
+            'users': [person(u) for u in User.objects.filter(is_active=True).exclude(pk=me.pk).order_by('username')],
+            'groups': [{
+                'id': g.id, 'name': g.name, 'is_public': g.is_public,
+                'members': (members := sorted(m.id for m in g.members.all())),
+                'joined': me.id in members,
+                'last_id': group_last.get(g.id, 0), 'unread': group_unread.get(g.id, 0),
+            } for g in groups],
+        })
+
+
+class UserListView(ListAPIView):
+    serializer_class = UserSerializer
+
+    def get_queryset(self):
+        return User.objects.filter(is_active=True).exclude(pk=self.request.user.pk).order_by('username')
+
+
+# ---- messages ------------------------------------------------------------------
+
 class SendMessageView(APIView):
     """
     Plain REST way to store a message. The desktop app does not use it: it
@@ -95,49 +196,305 @@ class SendMessageView(APIView):
     def post(self, request):
         serializer = SendMessageSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        chat = find_chat(request.user, user_id=serializer.validated_data['recipient_id'])
         content = serializer.validated_data['content']
 
         message = Message.objects.create(
             sender=request.user,
-            recipient=serializer.validated_data['recipient_id'],
+            **chat.target,
             content=content,
             checksum=crc32_hex(content),
             delivery_status=Message.DeliveryStatus.ACKED,
         )
+        announce(message, new=True)
         return Response(MessageSerializer(message).data, status=status.HTTP_201_CREATED)
 
 
 class MessageHistoryView(ListAPIView):
     """
-    Last 50 messages involving the current user, oldest first.
-    Optional ?with=<user_id> narrows it to one conversation.
+    The newest 50 messages of ?chat=u5 or ?chat=g3, oldest first.
+    &before=<id>: the 50 before that one. &since=<id>: everything from that one on.
     """
     serializer_class = MessageSerializer
 
     def get_queryset(self):
-        me = self.request.user
-        qs = Message.objects.select_related('sender', 'recipient')
+        messages = chat_from_key(self.request.user, self.request.query_params.get('chat')).messages()
+        messages = MessageSerializer.prefetch(messages)
+        before, since = self.number('before'), self.number('since')
+        if since is not None:
+            return messages.filter(id__gte=since).order_by('id')[:HISTORY_LIMIT_SINCE]
+        if before is not None:
+            messages = messages.filter(id__lt=before)
+        return list(messages.order_by('-id')[:HISTORY_LIMIT])[::-1]
 
-        peer_id = self.request.query_params.get('with')
-        if peer_id:
-            if not peer_id.isdecimal():
-                return Message.objects.none()
-            qs = qs.filter(
-                Q(sender=me, recipient_id=peer_id) | Q(sender_id=peer_id, recipient=me)
-            )
-        else:
-            qs = qs.filter(Q(sender=me) | Q(recipient=me))
-
-        latest = list(qs.order_by('-timestamp')[:HISTORY_LIMIT])
-        latest.reverse()
-        return latest
+    def number(self, name):
+        value = self.request.query_params.get(name)
+        if value is None:
+            return None
+        if not re.fullmatch('[0-9]{1,18}', value):
+            raise DRFValidationError({'error': f'{name} must be a message id'})
+        return int(value)
 
 
-class UserListView(ListAPIView):
-    serializer_class = UserSerializer
+class SearchView(ListAPIView):
+    """The newest messages that contain ?q=, from all chats of the user."""
+    serializer_class = MessageSerializer
 
     def get_queryset(self):
-        return User.objects.filter(is_active=True).exclude(pk=self.request.user.pk).order_by('username')
+        words = self.request.query_params.get('q', '').strip().replace('\0', '')
+        if len(words) < 2:
+            return Message.objects.none()
+        found = visible_messages(self.request.user).filter(content__icontains=words, deleted_at=None, is_call=False)
+        return MessageSerializer.prefetch(found).order_by('-id')[:SEARCH_LIMIT]
+
+
+class MessageView(APIView):
+    """Edit or delete one of your own messages."""
+
+    def own_message(self, request, msg_id):
+        message = get_object_or_404(visible_messages(request.user), msg_id=msg_id, deleted_at=None)
+        if message.sender_id != request.user.id or message.is_call:
+            raise PermissionDenied('you can only change your own messages')
+        return message
+
+    def patch(self, request, msg_id):
+        message = self.own_message(request, msg_id)
+        if message.attachment_id:
+            raise PermissionDenied('a file cannot be edited')
+        serializer = ContentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        message.content = serializer.validated_data['content']
+        message.edited_at = timezone.now()
+        message.save(update_fields=['content', 'edited_at'])
+        announce(message)
+        return Response(MessageSerializer(message).data)
+
+    def delete(self, request, msg_id):
+        message = self.own_message(request, msg_id)
+        attachment = message.attachment
+        with transaction.atomic():
+            message.content, message.attachment, message.deleted_at = '', None, timezone.now()
+            message.save(update_fields=['content', 'attachment', 'deleted_at'])
+            message.reactions.all().delete()
+            if attachment:
+                attachment.delete()
+            announce(message)
+        if attachment:
+            attachment.file.delete(save=False)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class ReactionView(APIView):
+    """The same emoji again takes the reaction back."""
+
+    def post(self, request, msg_id):
+        serializer = ReactionInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        message = get_object_or_404(visible_messages(request.user), msg_id=msg_id, deleted_at=None, is_call=False)
+        reaction, created = Reaction.objects.get_or_create(
+            message=message, user=request.user, emoji=serializer.validated_data['emoji'])
+        if not created:
+            reaction.delete()
+        announce(message)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class ReadView(APIView):
+    """This user has now seen the chat up to this message."""
+
+    def post(self, request):
+        chat = chat_from_key(request.user, request.data.get('chat'))
+        serializer = ReadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        message_id = serializer.validated_data['message_id']
+        if chat.mark_read(message_id) and chat.peer:
+            hub.publish([chat.peer.id], {'type': 'seen', 'chat': chat.key_for(chat.peer.id), 'message_id': message_id})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class TypingView(APIView):
+    def post(self, request):
+        chat = chat_from_key(request.user, request.data.get('chat'))
+        for user_id in chat.others():
+            hub.publish([user_id], {'type': 'typing', 'chat': chat.key_for(user_id), 'username': request.user.username})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ---- files -----------------------------------------------------------------------
+
+class FileUploadView(APIView):
+    """
+    Step 1 of sending a file: store it. The body is the file itself and ?chat=
+    says who may read it. Step 2 is a UCP message with its id.
+    """
+    parser_classes = [FileUploadParser]
+
+    def post(self, request):
+        file = request.data.get('file')
+        if not file:
+            return Response({'error': 'the file is empty'}, status=status.HTTP_400_BAD_REQUEST)
+        if file.size > settings.MAX_FILE_BYTES:
+            return Response({'error': f'the file is larger than {settings.MAX_FILE_BYTES // 2 ** 20} MB'},
+                            status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        chat = chat_from_key(request.user, request.query_params.get('chat'))
+        serializer = UploadSerializer(data={'name': file.name})
+        serializer.is_valid(raise_exception=True)
+
+        # housekeeping: files of this user that never became a message
+        for old in Attachment.objects.filter(sender=request.user, message=None,
+                                             created_at__lt=timezone.now() - KEEP_UNSENT_FILES):
+            old.delete()
+            old.file.delete(save=False)
+
+        attachment = Attachment.objects.create(
+            sender=request.user, **chat.target, name=serializer.validated_data['name'], size=file.size, file=file)
+        return Response(AttachmentSerializer(attachment).data, status=status.HTTP_201_CREATED)
+
+
+class FileView(APIView):
+    """The file itself, for everybody who can see its message."""
+
+    def get(self, request, file_id):
+        attachment = get_object_or_404(
+            Attachment, Q(message__in=visible_messages(request.user)) | Q(message=None, sender=request.user),
+            pk=file_id)
+        try:
+            with attachment.file.open() as file:
+                content = file.read()
+        except FileNotFoundError:
+            return Response({'error': 'the file is no longer on the server'}, status=status.HTTP_404_NOT_FOUND)
+        # Always a plain download, so a browser never runs an uploaded page.
+        return HttpResponse(content, content_type='application/octet-stream',
+                            headers={'Content-Disposition': 'attachment'})
+
+
+# ---- profile -----------------------------------------------------------------------
+
+class ProfileView(APIView):
+    def patch(self, request):
+        serializer = StatusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        Profile.objects.update_or_create(user=request.user, defaults=serializer.validated_data)
+        hub.publish(None, {'type': 'refresh'})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PhotoView(APIView):
+    """The app makes the photo small before it uploads it."""
+    parser_classes = [FileUploadParser]
+
+    def post(self, request):
+        file = request.data.get('file')
+        if not file or file.size > MAX_PHOTO_BYTES:
+            return Response({'error': 'the photo is empty or too large'}, status=status.HTTP_400_BAD_REQUEST)
+        photo = file.read()
+        if not photo.startswith(b'\xff\xd8\xff'):
+            return Response({'error': 'the photo must be a JPEG'}, status=status.HTTP_400_BAD_REQUEST)
+        return self.save(request.user, photo)
+
+    def delete(self, request):
+        return self.save(request.user, None)
+
+    def save(self, user, photo):
+        # The version is a time, so an old number never comes back for a different photo.
+        version = int(timezone.now().timestamp()) if photo else 0
+        Profile.objects.update_or_create(user=user, defaults={'photo': photo, 'photo_version': version})
+        hub.publish(None, {'type': 'refresh'})
+        return Response({'photo': version})
+
+
+class UserPhotoView(APIView):
+    def get(self, request, user_id):
+        profile = get_object_or_404(Profile, user_id=user_id, photo__isnull=False)
+        return HttpResponse(bytes(profile.photo), content_type='image/jpeg')
+
+
+# ---- groups ------------------------------------------------------------------------
+
+class GroupListView(APIView):
+    def post(self, request):
+        serializer = GroupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        with transaction.atomic():
+            group = Group.objects.create(name=data['name'], is_public=data['is_public'], created_by=request.user)
+            group.members.set([request.user, *data['member_ids']])
+        hub.publish(None, {'type': 'refresh'})
+        return Response({'id': group.id, 'name': group.name}, status=status.HTTP_201_CREATED)
+
+
+class GroupMembersView(APIView):
+    """Any member can add people."""
+
+    def post(self, request, group_id):
+        group = find_chat(request.user, group_id=group_id).group
+        serializer = MembersSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        for user in serializer.validated_data['member_ids'].exclude(chat_groups=group):
+            add_member(group, user)
+        hub.publish(None, {'type': 'refresh'})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class GroupJoinView(APIView):
+    def post(self, request, group_id):
+        add_member(get_object_or_404(Group, pk=group_id, is_public=True), request.user)
+        hub.publish(None, {'type': 'refresh'})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class GroupLeaveView(APIView):
+    def post(self, request, group_id):
+        find_chat(request.user, group_id=group_id).group.members.remove(request.user)
+        hub.publish(None, {'type': 'refresh'})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def add_member(group, user):
+    with transaction.atomic():
+        group.members.add(user)
+        find_chat(user, group_id=group.id).mark_read()  # old messages are not "new" for them
+
+
+# ---- calls -------------------------------------------------------------------------
+
+class CallSignalView(APIView):
+    """
+    Passes the call set-up (WebRTC) from one app to the other. Sound and picture
+    then go directly between the two computers, not through the server or UCP.
+    """
+
+    def post(self, request):
+        if int(request.META.get('CONTENT_LENGTH') or 0) > MAX_SIGNAL_BYTES:
+            return Response({'error': 'too large'}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        chat = chat_from_key(request.user, request.data.get('chat'))
+        serializer = SignalSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if chat.peer is None:
+            return Response({'error': 'calls are between two people'}, status=status.HTTP_400_BAD_REQUEST)
+        call_signal(request.user, chat.peer.id, **serializer.validated_data)
+        return Response({'online': hub.is_online(chat.peer.id)})
+
+
+class CallLogView(APIView):
+    """The line in the chat after a call, written by the caller's app."""
+
+    def post(self, request):
+        chat = chat_from_key(request.user, request.data.get('chat'))
+        serializer = CallLogSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if chat.peer is None:
+            return Response({'error': 'calls are between two people'}, status=status.HTTP_400_BAD_REQUEST)
+        seconds = serializer.validated_data['seconds']
+        name = 'video call' if serializer.validated_data['video'] else 'voice call'
+        content = f'Missed {name}' if seconds is None else f'{name.capitalize()}, {seconds // 60}:{seconds % 60:02}'
+        message, created = Message.objects.get_or_create(
+            msg_id=serializer.validated_data['call_id'],
+            defaults={'sender': request.user, **chat.target, 'content': content, 'is_call': True,
+                      'checksum': crc32_hex(content), 'delivery_status': Message.DeliveryStatus.ACKED})
+        if created:
+            announce(message, new=True)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class StatusView(APIView):

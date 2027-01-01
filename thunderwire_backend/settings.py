@@ -85,7 +85,9 @@ WSGI_APPLICATION = 'thunderwire_backend.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'thunderwire_db',
+        # Not 'thunderwire_db': that one belongs to the first version (git tag demo-safe),
+        # which must keep working. 'manage.py prepare_database' makes this one from it.
+        'NAME': os.environ.get('TW_DB_NAME', 'thunderwire_full'),
         'USER': 'thunderwire_user',
         'PASSWORD': os.environ['TW_DB_PASSWORD'],
         'HOST': 'localhost',
@@ -149,6 +151,13 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+
+
+# Files sent in chats. Nothing serves this folder directly: only FileView in
+# chat/views.py reads it, after checking who asks.
+
+MEDIA_ROOT = BASE_DIR / 'uploads'
+MAX_FILE_BYTES = 25 * 2 ** 20  # same limit in thunderwire/src/files.js
 
 
 # Email

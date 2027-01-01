@@ -7,3 +7,4 @@ db.sqlite3
 .vscode/
 ucp_server_key.pem
 https_server.pem
+uploads/

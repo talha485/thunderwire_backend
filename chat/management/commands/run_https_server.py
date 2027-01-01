@@ -53,5 +53,6 @@ class Command(BaseCommand):
         # The static files handler only serves the admin pages' styles.
         uvicorn.run(ASGIStaticFilesHandler(get_asgi_application()), host=host, port=port,
                     ssl_certfile=options['cert_file'], lifespan='off', log_level='warning',
+                    timeout_graceful_shutdown=2,  # live updates never end by themselves
                     # The default Windows loop prints an error whenever an app disappears suddenly.
                     loop='asyncio:SelectorEventLoop')

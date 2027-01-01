@@ -11,7 +11,8 @@ The desktop app is in the `thunderwire_frontend` repository.
 
 ## Set up (Windows, Python 3.13, PostgreSQL)
 
-1. Create the PostgreSQL user `thunderwire_user` and its database `thunderwire_db`.
+1. Create the PostgreSQL user: `CREATE ROLE thunderwire_user LOGIN CREATEDB PASSWORD '...';`
+   `start-server.bat` creates the database.
 2. `python -m venv ..\venv` and `..\venv\Scripts\python -m pip install -r requirements.txt`
 3. Copy `.env.example` to `.env` and fill it in.
 
@@ -19,7 +20,7 @@ The desktop app is in the `thunderwire_frontend` repository.
 
 `start-server.bat` starts both servers:
 
-- HTTPS on TCP 8443: login, user list and chat history
+- HTTPS on TCP 8443: login, user list, chat history and the contents of files (kept in `uploads/`)
 - UCP on UDP 9000: sending messages
 
 The HTTPS window shows the address to enter in the app on other computers. Allow them once through the

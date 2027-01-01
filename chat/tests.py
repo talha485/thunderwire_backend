@@ -83,7 +83,7 @@ class ApiFlowTests(APITestCase):
         self.assertEqual(r.status_code, 401)
 
     def test_protected_endpoints_require_token(self):
-        for url in ['/api/users/list/', '/api/messages/history/']:
+        for url in ['/api/users/list/', '/api/messages/history/', '/api/overview/', '/api/messages/search/']:
             self.assertEqual(self.client.get(url).status_code, 401)
         self.assertEqual(self.client.post('/api/messages/send/', {}).status_code, 401)
         self.assertEqual(self.client.post('/api/logout/').status_code, 401)
@@ -116,7 +116,7 @@ class ApiFlowTests(APITestCase):
         self.assertEqual(r.data['delivery_status'], Message.DeliveryStatus.ACKED)
 
         self.login('bob')
-        r = self.client.get(f'/api/messages/history/?with={self.alice.id}')
+        r = self.client.get(f'/api/messages/history/?chat=u{self.alice.id}')
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.data[0]['content'], 'hello bob')
 
@@ -131,16 +131,22 @@ class ApiFlowTests(APITestCase):
         for i in range(60):
             Message.objects.create(sender=self.alice, recipient=self.bob, content=str(i), checksum=crc32_hex(str(i)))
         self.login()
-        r = self.client.get('/api/messages/history/')
+        r = self.client.get(f'/api/messages/history/?chat=u{self.bob.id}')
         self.assertEqual(len(r.data), 50)
         self.assertEqual(r.data[0]['content'], '10')
         self.assertEqual(r.data[-1]['content'], '59')
+        first = r.data[0]['id']
+        r = self.client.get(f'/api/messages/history/?chat=u{self.bob.id}&before={first}')
+        self.assertEqual([m['content'] for m in r.data], [str(i) for i in range(10)])
+        r = self.client.get(f'/api/messages/history/?chat=u{self.bob.id}&since={first + 45}')
+        self.assertEqual([m['content'] for m in r.data], [str(i) for i in range(55, 60)])
 
     def test_history_does_not_leak_other_conversations(self):
         carol = User.objects.create_user('carol', password='pass12345')
         Message.objects.create(sender=self.bob, recipient=carol, content='secret', checksum='0')
         self.login()
-        self.assertEqual(self.client.get('/api/messages/history/').data, [])
+        self.assertEqual(self.client.get(f'/api/messages/history/?chat=u{self.bob.id}').data, [])
+        self.assertEqual(self.client.get('/api/messages/search/?q=secret').data, [])
 
     def test_status_is_public(self):
         r = self.client.get('/api/status/')
@@ -203,9 +209,14 @@ class AccountInputTests(APITestCase):
     def test_history_with_odd_user_ids(self):
         session = Session.objects.create(user=self.alice)
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {session.token}')
-        for peer in ('²', '9' * 30, '-1', 'x'):
-            r = self.client.get('/api/messages/history/', {'with': peer})
-            self.assertEqual((r.status_code, r.data), (200, []), peer)
+        for chat in ('u²', 'u' + '9' * 30, 'u-1', 'x', '', 'u999999999', 'g1', f'u{self.alice.id}'):
+            r = self.client.get('/api/messages/history/', {'chat': chat})
+            self.assertEqual(r.status_code, 400, chat)
+        self.assertEqual(self.client.get('/api/messages/history/').status_code, 400)
+        bob = User.objects.create_user('bobby')
+        for name in ('before', 'since'):
+            r = self.client.get('/api/messages/history/', {'chat': f'u{bob.id}', name: 'x'})
+            self.assertEqual(r.status_code, 400)
 
 
 def make_users():
@@ -246,6 +257,15 @@ class UCPStoreTests(TestCase):
         self.assertRejected(self.packet('b', msg_id=packet.msg_id), ErrorCode.CONFLICT)
         bobs = Session.objects.create(user=self.bob)
         self.assertRejected(self.packet('a', msg_id=packet.msg_id, token=bobs.token), ErrorCode.CONFLICT)
+
+    def test_resend_after_edit_or_delete_is_confirmed_and_changes_nothing(self):
+        packet = self.packet('first')
+        store_message(packet)
+        Message.objects.update(content='edited', edited_at=timezone.now())
+        store_message(packet)
+        Message.objects.update(content='', deleted_at=timezone.now())
+        store_message(packet)
+        self.assertEqual([m.content for m in Message.objects.all()], [''])
 
     def test_bad_sessions_are_refused(self):
         self.assertRejected(self.packet(token=uuid.uuid4()), ErrorCode.UNAUTHORIZED)

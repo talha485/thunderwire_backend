@@ -24,6 +24,7 @@ jobs:
     env:
       TW_SECRET_KEY: only-for-tests
       TW_DB_PASSWORD: only-for-tests
+      TW_DB_NAME: thunderwire_db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

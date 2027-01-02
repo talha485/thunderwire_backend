@@ -10,7 +10,14 @@ def clean_text(text):
     return ''.join(c for c in text if c.isprintable() or c in '\u200c\u200d')
 
 
-class RegisterSerializer(serializers.Serializer):
+class EmailSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+
+    def validate_email(self, value):
+        return value.lower()  # so that one address cannot belong to two accounts
+
+
+class RegisterSerializer(EmailSerializer):
     username = serializers.CharField(max_length=150, validators=[UnicodeUsernameValidator()])
     password = serializers.CharField(max_length=128, trim_whitespace=False)
 
@@ -22,6 +29,15 @@ class LoginSerializer(serializers.Serializer):
 
 class PasswordSerializer(serializers.Serializer):
     old_password = serializers.CharField(max_length=128, trim_whitespace=False)
+    new_password = serializers.CharField(max_length=128, trim_whitespace=False)
+
+
+class ChangeEmailSerializer(EmailSerializer):
+    password = serializers.CharField(max_length=128, trim_whitespace=False)
+
+
+class ResetPasswordSerializer(EmailSerializer):
+    code = serializers.CharField(max_length=20)
     new_password = serializers.CharField(max_length=128, trim_whitespace=False)
 
 

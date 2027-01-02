@@ -23,6 +23,9 @@ The desktop app is in the `thunderwire_frontend` repository.
 - HTTPS on TCP 8443: login, user list, chat history and the contents of files (kept in `uploads/`)
 - UCP on UDP 9000: sending messages
 
+A password reset code appears in the HTTPS window, because emails are printed there (`MAILERS` in `settings.py`).
+An account without an email needs `python manage.py changepassword <username>`.
+
 The HTTPS window shows the address to enter in the app on other computers. Allow them once through the
 firewall of the server computer (PowerShell as administrator, private networks only):
 

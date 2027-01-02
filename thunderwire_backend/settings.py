@@ -162,12 +162,17 @@ MAX_FILE_BYTES = 25 * 2 ** 20  # same limit in thunderwire/src/files.js
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
+# Prints every email in the window of the HTTPS server, e.g. the password reset code.
+# For real emails, use the SMTP backend with a mail account here; nothing else changes.
 
 MAILERS = {
     'default': {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+
+DEFAULT_FROM_EMAIL = 'ThunderWire <noreply@thunderwire.local>'
 
 
 # Django REST Framework
@@ -181,8 +186,8 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
-    # Against password guessing: login attempts per client address.
-    'DEFAULT_THROTTLE_RATES': {'login': '10/min'},
+    # Against guessing passwords and reset codes: attempts per client address.
+    'DEFAULT_THROTTLE_RATES': {'login': '10/min', 'reset': '10/min'},
     # No proxy in front of us: do not believe X-Forwarded-For.
     'NUM_PROXIES': 0,
 }

@@ -164,6 +164,9 @@ def _load_message(message_id):
             user_ids = list(message.group.members.values_list('id', flat=True))
         else:
             user_ids = [message.sender_id, message.recipient_id]
+        # A later edit or reaction must not bring it back for those who deleted it for themselves.
+        hidden_for = set(message.hidden_for.values_list('id', flat=True))
+        user_ids = [user_id for user_id in user_ids if user_id not in hidden_for]
         return json.loads(json.dumps(MessageSerializer(message).data, default=str)), user_ids
     finally:
         connection.close()  # back to the pool

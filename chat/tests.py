@@ -38,15 +38,24 @@ class ApiFlowTests(APITestCase):
         return r.data['token']
 
     def test_register(self):
-        r = self.client.post('/api/register/', {'username': 'carol', 'password': 'Str0ng-pass'}, format='json')
+        r = self.client.post('/api/register/', {'username': 'carol', 'email': 'Carol@example.org', 'password': 'Str0ng-pass'}, format='json')
         self.assertEqual(r.status_code, 201)
-        r = self.client.post('/api/register/', {'username': 'carol', 'password': 'Str0ng-pass'}, format='json')
+        r = self.client.post('/api/register/', {'username': 'carol', 'email': 'Carol@example.org', 'password': 'Str0ng-pass'}, format='json')
         self.assertEqual(r.status_code, 400)
         self.assertEqual(r.data['error'], 'username already taken')
 
+    def test_email_is_required_and_belongs_to_one_account(self):
+        def register(name, **email):
+            return self.client.post('/api/register/', {'username': name, 'password': 'Str0ng-pass', **email}, format='json')
+        for bad in ({}, {'email': ''}, {'email': 'nobody'}):
+            self.assertEqual(register('carol', **bad).status_code, 400)
+        self.assertEqual(register('carol', email='Carol@Example.org').status_code, 201)
+        self.assertEqual(User.objects.get(username='carol').email, 'carol@example.org')
+        self.assertEqual(register('dave', email='CAROL@example.org').data['error'], 'this email already has an account')
+
     def test_register_rejects_weak_passwords(self):
         for bad in ['short', 'password', '12345678']:
-            r = self.client.post('/api/register/', {'username': 'dave', 'password': bad}, format='json')
+            r = self.client.post('/api/register/', {'username': 'dave', 'email': 'dave@example.org', 'password': bad}, format='json')
             self.assertEqual(r.status_code, 400, bad)
             self.assertIn('error', r.data)
         self.assertFalse(User.objects.filter(username='dave').exists())
@@ -177,7 +186,7 @@ class AccountInputTests(APITestCase):
         self.alice = User.objects.create_user('alice', password='pass12345')
 
     def register(self, username, password='Str0ng-pass'):
-        return self.client.post('/api/register/', {'username': username, 'password': password}, format='json')
+        return self.client.post('/api/register/', {'username': username, 'email': 'new@example.org', 'password': password}, format='json')
 
     def login(self, password, **headers):
         return self.client.post('/api/login/', {'username': 'alice', 'password': password}, format='json', **headers)

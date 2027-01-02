@@ -7,6 +7,9 @@ urlpatterns = [
     path('login/', views.LoginView.as_view(), name='login'),
     path('logout/', views.LogoutView.as_view(), name='logout'),
     path('password/', views.PasswordView.as_view(), name='password'),
+    path('password/forgot/', views.ForgotPasswordView.as_view(), name='password-forgot'),
+    path('password/reset/', views.ResetPasswordView.as_view(), name='password-reset'),
+    path('email/', views.EmailView.as_view(), name='email'),
     path('status/', views.StatusView.as_view(), name='status'),
 
     path('live/', live_view, name='live'),
@@ -20,6 +23,7 @@ urlpatterns = [
     path('messages/history/', views.MessageHistoryView.as_view(), name='messages-history'),
     path('messages/search/', views.SearchView.as_view(), name='messages-search'),
     path('messages/<uuid:msg_id>/', views.MessageView.as_view(), name='message'),
+    path('messages/<uuid:msg_id>/hide/', views.HideView.as_view(), name='message-hide'),
     path('messages/<uuid:msg_id>/react/', views.ReactionView.as_view(), name='message-react'),
     path('read/', views.ReadView.as_view(), name='read'),
     path('typing/', views.TypingView.as_view(), name='typing'),

@@ -78,6 +78,7 @@ class Message(models.Model):
     edited_at = models.DateTimeField(null=True, blank=True)
     # The row stays, so that a late resend cannot bring a deleted message back.
     deleted_at = models.DateTimeField(null=True, blank=True)
+    hidden_for = models.ManyToManyField(User, related_name='+', blank=True)  # "Delete for me"
 
     class Meta:
         constraints = [one_target('message_one_target')]

@@ -1,11 +1,14 @@
 import re
+import secrets
 from collections import Counter
 from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
+from django.core.mail import send_mail
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Max, OuterRef, Prefetch, Q, Subquery
 from django.db.models.functions import Coalesce
@@ -24,9 +27,9 @@ from .chats import chat_from_key, find_chat, visible_messages
 from .live import announce, call_signal, hub
 from .models import Attachment, Group, Message, Profile, Reaction, ReadMark, Session
 from .serializers import (
-    AttachmentSerializer, CallLogSerializer, ContentSerializer, GroupSerializer, LoginSerializer, MembersSerializer,
-    MessageSerializer, PasswordSerializer, ReactionInputSerializer, ReadSerializer, RegisterSerializer,
-    SendMessageSerializer, SignalSerializer, StatusSerializer, UploadSerializer, UserSerializer,
+    AttachmentSerializer, CallLogSerializer, ChangeEmailSerializer, ContentSerializer, EmailSerializer, GroupSerializer,
+    LoginSerializer, MembersSerializer, MessageSerializer, PasswordSerializer, ReactionInputSerializer, ReadSerializer,
+    RegisterSerializer, ResetPasswordSerializer, SendMessageSerializer, SignalSerializer, StatusSerializer, UploadSerializer, UserSerializer,
 )
 from .utils import crc32_hex
 
@@ -36,6 +39,12 @@ SEARCH_LIMIT = 30
 KEEP_UNSENT_FILES = timedelta(days=7)  # so that a failed message can still be retried
 MAX_PHOTO_BYTES = 200_000
 MAX_SIGNAL_BYTES = 100_000
+RESET_SECONDS = 600  # how long a password reset code is valid
+RESET_TRIES = 5
+
+
+def account_with(email):
+    return User.objects.filter(email__iexact=email, is_active=True).order_by('id').first()
 
 
 class RegisterView(APIView):
@@ -51,6 +60,9 @@ class RegisterView(APIView):
         # "ALICE" would be too easy to confuse with "alice".
         if User.objects.filter(username__iexact=username).exists():
             return Response({'error': 'username already taken'}, status=status.HTTP_400_BAD_REQUEST)
+        email = serializer.validated_data['email']
+        if User.objects.filter(email__iexact=email).exists():
+            return Response({'error': 'this email already has an account'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Runs AUTH_PASSWORD_VALIDATORS from settings (min length 8, not too
         # common, not all digits, not similar to the username).
@@ -61,7 +73,7 @@ class RegisterView(APIView):
 
         try:
             with transaction.atomic():
-                user = User.objects.create_user(username=username, password=password)
+                user = User.objects.create_user(username=username, email=email, password=password)
         except IntegrityError:  # someone else took the name a moment ago
             return Response({'error': 'username already taken'}, status=status.HTTP_400_BAD_REQUEST)
         hub.publish(None, {'type': 'refresh'})  # the new person appears in all sidebars
@@ -127,6 +139,87 @@ class PasswordView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class EmailView(APIView):
+    """Accounts from before version 1.3 have no email yet. Needs the password, because the email can reset it."""
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
+
+    def post(self, request):
+        serializer = ChangeEmailSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not request.user.check_password(serializer.validated_data['password']):
+            return Response({'error': 'the current password is wrong'}, status=status.HTTP_400_BAD_REQUEST)
+        email = serializer.validated_data['email']
+        if User.objects.filter(email__iexact=email).exclude(pk=request.user.pk).exists():
+            return Response({'error': 'this email already has an account'}, status=status.HTTP_400_BAD_REQUEST)
+        request.user.email = email
+        request.user.save(update_fields=['email'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class ForgotPasswordView(APIView):
+    """
+    Step 1 of a password reset: emails a 6-digit code. During development the email
+    is printed in the window of the HTTPS server (see MAILERS in settings.py).
+    The codes are only kept in the memory of this server.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'reset'
+
+    def post(self, request):
+        serializer = EmailSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = account_with(serializer.validated_data['email'])
+        if user:
+            code = f'{secrets.randbelow(10 ** 6):06}'
+            cache.set(f'reset-tries:{user.pk}', 0, RESET_SECONDS)
+            cache.set(f'reset-code:{user.pk}', code, RESET_SECONDS)
+            send_mail('ThunderWire password reset',
+                      f'Your code is {code}\n\nIt is valid for {RESET_SECONDS // 60} minutes. '
+                      'If you did not ask for it, ignore this email.', None, [user.email])
+        # The same answer for an unknown email: it must not reveal who has an account.
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class ResetPasswordView(APIView):
+    """Step 2: the code and a new password."""
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'reset'
+
+    def post(self, request):
+        serializer = ResetPasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = account_with(serializer.validated_data['email'])
+        if not user or not self.code_is_right(user, serializer.validated_data['code']):
+            return Response({'error': 'the code is wrong or no longer valid'}, status=status.HTTP_400_BAD_REQUEST)
+        password = serializer.validated_data['new_password']
+        try:
+            validate_password(password, user=user)
+        except ValidationError as e:
+            return Response({'error': ' '.join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        cache.delete(f'reset-code:{user.pk}')  # works only once
+        user.set_password(password)
+        user.save(update_fields=['password'])
+        Session.objects.filter(user=user).delete()  # signed out everywhere
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def code_is_right(self, user, code):
+        tries, right = f'reset-tries:{user.pk}', cache.get(f'reset-code:{user.pk}')
+        if right is None:
+            return False
+        cache.add(tries, 0, RESET_SECONDS)
+        if cache.incr(tries) > RESET_TRIES:
+            return False
+        if not secrets.compare_digest(code.strip().encode(), right.encode()):
+            return False
+        cache.set(tries, 0, RESET_SECONDS)  # a weak new password is not a wrong code
+        return True
+
+
 # ---- what the sidebar shows --------------------------------------------------
 
 class OverviewView(APIView):
@@ -134,7 +227,8 @@ class OverviewView(APIView):
 
     def get(self, request):
         me = request.user
-        direct = Message.objects.filter(group=None)
+        shown = Message.objects.exclude(hidden_for=me)
+        direct = shown.filter(group=None)
         last = Counter()  # user id -> newest message id
         for person, rows in (('recipient', direct.filter(sender=me)), ('sender', direct.filter(recipient=me))):
             for user_id, newest in rows.values_list(person).annotate(Max('id')).order_by():
@@ -159,16 +253,16 @@ class OverviewView(APIView):
             }
 
         mine = Group.objects.filter(members=me)
-        group_last = dict(Message.objects.filter(group__in=mine).values_list('group').annotate(Max('id')).order_by())
+        group_last = dict(shown.filter(group__in=mine).values_list('group').annotate(Max('id')).order_by())
         group_unread = dict(
-            Message.objects.filter(group__in=mine, deleted_at=None).exclude(sender=me)
+            shown.filter(group__in=mine, deleted_at=None).exclude(sender=me)
             .filter(id__gt=Coalesce(Subquery(marks.filter(group=OuterRef('group')).values('last_id')[:1]), 0))
             .values_list('group').annotate(Count('id')).order_by())
         groups = Group.objects.filter(Q(is_public=True) | Q(pk__in=mine)).prefetch_related(
             Prefetch('members', User.objects.only('id'))).order_by('name', 'id')
 
         return Response({
-            'me': person(me),
+            'me': {**person(me), 'email': me.email},  # nobody else sees it
             'users': [person(u) for u in User.objects.filter(is_active=True).exclude(pk=me.pk).order_by('username')],
             'groups': [{
                 'id': g.id, 'name': g.name, 'is_public': g.is_public,
@@ -219,7 +313,7 @@ class MessageHistoryView(ListAPIView):
 
     def get_queryset(self):
         messages = chat_from_key(self.request.user, self.request.query_params.get('chat')).messages()
-        messages = MessageSerializer.prefetch(messages)
+        messages = MessageSerializer.prefetch(messages.exclude(hidden_for=self.request.user))
         before, since = self.number('before'), self.number('since')
         if since is not None:
             return messages.filter(id__gte=since).order_by('id')[:HISTORY_LIMIT_SINCE]
@@ -245,6 +339,7 @@ class SearchView(ListAPIView):
         if len(words) < 2:
             return Message.objects.none()
         found = visible_messages(self.request.user).filter(content__icontains=words, deleted_at=None, is_call=False)
+        found = found.exclude(hidden_for=self.request.user)
         return MessageSerializer.prefetch(found).order_by('-id')[:SEARCH_LIMIT]
 
 
@@ -284,6 +379,16 @@ class MessageView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class HideView(APIView):
+    """Delete for me: everybody else keeps the message."""
+
+    def post(self, request, msg_id):
+        message = get_object_or_404(visible_messages(request.user), msg_id=msg_id)
+        message.hidden_for.add(request.user)
+        hub.publish([request.user.id], {'type': 'hidden', 'id': message.id, 'msg_id': str(message.msg_id)})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class ReactionView(APIView):
     """The same emoji again takes the reaction back."""
 
@@ -315,8 +420,10 @@ class ReadView(APIView):
 class TypingView(APIView):
     def post(self, request):
         chat = chat_from_key(request.user, request.data.get('chat'))
+        stopped = request.data.get('stopped') is True
         for user_id in chat.others():
-            hub.publish([user_id], {'type': 'typing', 'chat': chat.key_for(user_id), 'username': request.user.username})
+            hub.publish([user_id], {'type': 'typing', 'chat': chat.key_for(user_id),
+                                    'username': request.user.username, 'stopped': stopped})
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

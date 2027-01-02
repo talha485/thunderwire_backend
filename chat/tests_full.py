@@ -1,7 +1,9 @@
 """Tests of files, groups, calls and everything around a message."""
 import asyncio
 import json
+import re
 import threading
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -9,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 from asgiref.sync import sync_to_async
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.cache import cache
 from django.db import connection
 from django.test import AsyncClient, TransactionTestCase, override_settings
@@ -163,6 +166,38 @@ class MessageActionTests(ChatTestCase):
         for method, path in (('patch', url), ('delete', url), ('post', f'{url}react/')):
             self.call(self.alice, method, path, {'content': 'x', 'emoji': '👍'}, 404)
 
+    def test_delete_for_me_hides_it_only_for_me(self):
+        kept, m = self.send(self.alice, self.bob, 'first'), self.send(self.alice, self.bob, 'secret words')
+        history = lambda user, other: [row['content'] for row in self.call(
+            user, 'get', f'/messages/history/?chat=u{other.id}').json()]
+        url = f'/messages/{m.msg_id}/'
+        self.call(self.eve, 'post', f'{url}hide/', expect=404)
+        for _ in range(2):
+            self.call(self.bob, 'post', f'{url}hide/', expect=204)  # also somebody else's message
+        self.assertEqual(history(self.bob, self.alice), ['first'])
+        self.assertEqual(history(self.alice, self.bob), ['first', 'secret words'])
+        self.assertEqual(self.call(self.bob, 'get', '/messages/search/', {'q': 'secret'}).json(), [])
+        self.assertEqual(len(self.call(self.alice, 'get', '/messages/search/', {'q': 'secret'}).json()), 1)
+        shown = self.overview(self.bob)['alice']
+        self.assertEqual((shown['unread'], shown['last_id']), (1, kept.id))
+        self.assertEqual(self.overview(self.alice)['bob']['last_id'], m.id)
+        # A later change is not sent to bob, and a late resend does not bring it back.
+        with mock.patch.object(live.connection, 'close'):
+            self.assertEqual(live._load_message(m.pk)[1], [self.alice.id])
+        self.send(self.alice, self.bob, 'secret words', msg_id=m.msg_id)
+        self.assertEqual(history(self.bob, self.alice), ['first'])
+        self.call(self.alice, 'delete', url, expect=204)
+        self.call(self.alice, 'post', f'{url}hide/', expect=204)  # also the line that is left
+        self.assertEqual(history(self.alice, self.bob), ['first'])
+
+    def test_delete_for_me_in_a_group(self):
+        group = Group.objects.create(name='team', is_public=False)
+        group.members.set([self.alice, self.bob])
+        m = self.send(self.alice, group, 'hi all')
+        self.call(self.bob, 'post', f'/messages/{m.msg_id}/hide/', expect=204)
+        self.assertEqual((self.overview(self.bob)['team']['unread'], self.overview(self.bob)['team']['last_id']), (0, 0))
+        self.assertEqual(self.overview(self.alice)['team']['last_id'], m.id)
+
     def test_reactions_toggle(self):
         url = f'/messages/{self.send(self.alice, self.bob, "hi").msg_id}/react/'
         shown = lambda: [(r['emoji'], r['user']['username']) for r in self.call(
@@ -293,6 +328,76 @@ class ProfileTests(ChatTestCase):
         self.assertEqual(list(Session.objects.filter(user=self.alice)), [self.sessions[self.alice]])
 
 
+class PasswordResetTests(ChatTestCase):
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.alice.email = 'alice@example.org'
+        self.alice.set_password('old-Secret-1')
+        self.alice.save()
+
+    def post(self, path, **data):
+        return self.client.post(f'/api/password/{path}/', data, format='json')
+
+    def ask(self, email='alice@example.org'):
+        self.assertEqual(self.post('forgot', email=email).status_code, 204)
+        return re.search(r'code is (\d{6})', mail.outbox[-1].body)[1] if mail.outbox else None
+
+    def reset(self, code, password='new-Secret-1', email='alice@example.org'):
+        return self.post('reset', email=email, code=code, new_password=password).status_code
+
+    def has_password(self, password):
+        self.alice.refresh_from_db()
+        return self.alice.check_password(password)
+
+    def test_reset_works_once_and_signs_out_everywhere(self):
+        code = self.ask('ALICE@example.org')
+        self.assertEqual(mail.outbox[0].to, ['alice@example.org'])
+        self.assertEqual(self.reset(code, '123'), 400)  # too weak; the code stays valid
+        self.assertEqual(self.reset(f' {code} '), 204)
+        self.assertTrue(self.has_password('new-Secret-1'))
+        self.assertFalse(Session.objects.filter(user=self.alice).exists())
+        self.assertTrue(Session.objects.filter(user=self.bob).exists())
+        self.assertEqual(self.reset(code, 'other-Secret-1'), 400)
+
+    def test_unknown_email_gets_the_same_answer_and_no_code(self):
+        self.assertIsNone(self.ask('nobody@example.org'))
+        self.assertEqual(self.reset('000000', email='nobody@example.org'), 400)
+        self.assertEqual(self.reset('000000'), 400)  # nobody asked for a code
+
+    def test_guessing_is_stopped(self):
+        code = self.ask()
+        wrong = f'{(int(code) + 1) % 10 ** 6:06}'
+        for _ in range(5):
+            self.assertEqual(self.reset(wrong), 400)
+        self.assertEqual(self.reset(code), 400)  # too late, even with the right one
+        self.assertTrue(self.has_password('old-Secret-1'))
+        for _ in range(3):
+            self.ask()
+        self.assertEqual(self.post('forgot', email='alice@example.org').status_code, 429)
+
+    def test_only_the_newest_code_of_this_account_works(self):
+        first, second = self.ask(), self.ask()
+        if first != second:
+            self.assertEqual(self.reset(first), 400)
+        self.bob.email = 'bob@example.org'
+        self.bob.save()
+        self.assertEqual(self.reset(second, email='bob@example.org'), 400)
+        with mock.patch('django.core.cache.backends.locmem.time.time', return_value=time.time() + 601):
+            self.assertEqual(self.reset(second), 400)
+        self.assertEqual(self.reset(self.ask()), 204)
+
+    def test_email_change_needs_the_password(self):
+        self.call(self.alice, 'post', '/email/', {'email': 'new@example.org', 'password': 'wrong'}, 400)
+        self.call(self.alice, 'post', '/email/', {'email': 'New@example.org', 'password': 'old-Secret-1'}, 204)
+        me = self.call(self.alice, 'get', '/overview/').json()
+        self.assertEqual(me['me']['email'], 'new@example.org')
+        self.assertNotIn('email', me['users'][0])
+        self.bob.set_password('bob-Secret-1')
+        self.bob.save()
+        self.call(self.bob, 'post', '/email/', {'email': 'NEW@example.org', 'password': 'bob-Secret-1'}, 400)
+
+
 class CallTests(ChatTestCase):
     def test_log_is_written_once(self):
         call_id = str(uuid.uuid4())
@@ -381,7 +486,10 @@ class LiveTests(TransactionTestCase):
             thread.join()
             self.assertEqual((event['new'], event['message']['content'], event['message']['sender']['username']), (True, 'live!', 'bob'))
             await post(session, '/typing/', {'chat': f'u{bob.id}'})
-            self.assertEqual((await until(bob_lines, 'typing'))['chat'], f'u{alice.id}')
+            typing = await until(bob_lines, 'typing')
+            self.assertEqual((typing['chat'], typing['stopped']), (f'u{alice.id}', False))
+            await post(session, '/typing/', {'chat': f'u{bob.id}', 'stopped': True})
+            self.assertTrue((await until(bob_lines, 'typing'))['stopped'])
             await post(session, '/read/', {'chat': f'u{bob.id}', 'message_id': event['message']['id']})
             self.assertEqual((await until(bob_lines, 'seen'))['message_id'], event['message']['id'])
 
